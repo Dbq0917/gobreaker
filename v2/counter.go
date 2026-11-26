@@ -3,7 +3,8 @@ package gobreaker
 // Counts holds the numbers of requests and their successes/failures/exclusions.
 // CircuitBreaker clears the internal Counts either
 // on the change of the state or at the closed-state intervals.
-// Counts ignores the results of the requests sent before clearing.
+// A result reported after that change stays attached to the generation that
+// admitted its request and never modifies the current generation's Counts.
 type Counts struct {
 	Requests             uint32
 	TotalSuccesses       uint32

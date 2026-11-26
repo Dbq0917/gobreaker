@@ -43,7 +43,8 @@ func (s State) String() string {
 // Counts holds the numbers of requests and their successes/failures.
 // CircuitBreaker clears the internal Counts either
 // on the change of the state or at the closed-state intervals.
-// Counts ignores the results of the requests sent before clearing.
+// A result reported after that change stays attached to the generation that
+// admitted its request and never modifies the current generation's Counts.
 type Counts struct {
 	Requests             uint32
 	TotalSuccesses       uint32
@@ -123,11 +124,21 @@ type CircuitBreaker struct {
 	isSuccessful  func(err error) bool
 	onStateChange func(name string, from State, to State)
 
-	mutex      sync.Mutex
-	state      State
+	mutex               sync.Mutex
+	state               State
+	stateEpoch          uint64
+	generation          uint64
+	counts              Counts
+	genCounts           *Counts
+	genCountsGeneration uint64
+	expiry              time.Time
+}
+
+type requestToken struct {
 	generation uint64
-	counts     Counts
-	expiry     time.Time
+	stateEpoch uint64
+	state      State
+	counts     *Counts
 }
 
 // TwoStepCircuitBreaker is like CircuitBreaker but instead of surrounding a function
@@ -226,7 +237,7 @@ func (cb *CircuitBreaker) Counts() Counts {
 // If a panic occurs in the request, the CircuitBreaker handles it as an error
 // and causes the same panic again.
 func (cb *CircuitBreaker) Execute(req func() (interface{}, error)) (interface{}, error) {
-	generation, err := cb.beforeRequest()
+	token, err := cb.acquireRequest()
 	if err != nil {
 		return nil, err
 	}
@@ -234,13 +245,13 @@ func (cb *CircuitBreaker) Execute(req func() (interface{}, error)) (interface{},
 	defer func() {
 		e := recover()
 		if e != nil {
-			cb.afterRequest(generation, false)
+			cb.completeRequest(token, false)
 			panic(e)
 		}
 	}()
 
 	result, err := req()
-	cb.afterRequest(generation, cb.isSuccessful(err))
+	cb.completeRequest(token, cb.isSuccessful(err))
 	return result, err
 }
 
@@ -263,70 +274,111 @@ func (tscb *TwoStepCircuitBreaker) Counts() Counts {
 // register the success or failure in a separate step. If the circuit breaker doesn't allow
 // requests, it returns an error.
 func (tscb *TwoStepCircuitBreaker) Allow() (done func(success bool), err error) {
-	generation, err := tscb.cb.beforeRequest()
+	token, err := tscb.cb.acquireRequest()
 	if err != nil {
 		return nil, err
 	}
 
 	return func(success bool) {
-		tscb.cb.afterRequest(generation, success)
+		tscb.cb.completeRequest(token, success)
 	}, nil
 }
 
-func (cb *CircuitBreaker) beforeRequest() (uint64, error) {
+func (cb *CircuitBreaker) acquireRequest() (requestToken, error) {
 	cb.mutex.Lock()
 	defer cb.mutex.Unlock()
 
 	now := time.Now()
 	state, generation := cb.currentState(now)
+	if cb.genCounts == nil || cb.genCountsGeneration != generation {
+		cb.genCounts = &Counts{}
+		cb.genCountsGeneration = generation
+	}
+	token := requestToken{
+		generation: generation,
+		stateEpoch: cb.stateEpoch,
+		state:      state,
+		counts:     cb.genCounts,
+	}
 
 	if state == StateOpen {
-		return generation, ErrOpenState
+		return token, ErrOpenState
 	} else if state == StateHalfOpen && cb.counts.Requests >= cb.maxRequests {
-		return generation, ErrTooManyRequests
+		return token, ErrTooManyRequests
 	}
 
 	cb.counts.onRequest()
-	return generation, nil
+	cb.syncGenCounts(token.counts)
+	return token, nil
 }
 
-func (cb *CircuitBreaker) afterRequest(before uint64, success bool) {
+func (cb *CircuitBreaker) completeRequest(token requestToken, success bool) {
 	cb.mutex.Lock()
 	defer cb.mutex.Unlock()
 
 	now := time.Now()
 	state, generation := cb.currentState(now)
-	if generation != before {
+	if generation != token.generation {
+		cb.completeStaleRequest(token, state, now, success)
+		return
+	}
+	if token.counts == nil {
+		token.counts = cb.genCounts
+	}
+
+	if success {
+		cb.onSuccess(state, now, token.counts)
+	} else {
+		cb.onFailure(state, now, token.counts)
+	}
+}
+
+func (cb *CircuitBreaker) completeStaleRequest(token requestToken, state State, now time.Time, success bool) {
+	if token.counts == nil {
 		return
 	}
 
 	if success {
-		cb.onSuccess(state, now)
+		token.counts.onSuccess()
 	} else {
-		cb.onFailure(state, now)
+		token.counts.onFailure()
+		if token.state == StateClosed && state == StateClosed && cb.stateEpoch == token.stateEpoch &&
+			cb.readyToTrip(*token.counts) {
+			cb.setState(StateOpen, now)
+		}
 	}
 }
 
-func (cb *CircuitBreaker) onSuccess(state State, now time.Time) {
+func (cb *CircuitBreaker) syncGenCounts(counts *Counts) {
+	if counts != nil {
+		*counts = cb.counts
+	}
+}
+
+func (cb *CircuitBreaker) onSuccess(state State, now time.Time, genCounts *Counts) {
 	switch state {
 	case StateClosed:
 		cb.counts.onSuccess()
+		cb.syncGenCounts(genCounts)
 	case StateHalfOpen:
 		cb.counts.onSuccess()
+		cb.syncGenCounts(genCounts)
 		if cb.counts.ConsecutiveSuccesses >= cb.maxRequests {
 			cb.setState(StateClosed, now)
 		}
 	}
 }
 
-func (cb *CircuitBreaker) onFailure(state State, now time.Time) {
+func (cb *CircuitBreaker) onFailure(state State, now time.Time, genCounts *Counts) {
 	switch state {
 	case StateClosed:
 		cb.counts.onFailure()
+		cb.syncGenCounts(genCounts)
 		if cb.readyToTrip(cb.counts) {
 			cb.setState(StateOpen, now)
 		}
 	case StateHalfOpen:
+		cb.syncGenCounts(genCounts)
 		cb.setState(StateOpen, now)
 	}
 }
@@ -352,6 +404,7 @@ func (cb *CircuitBreaker) setState(state State, now time.Time) {
 
 	prev := cb.state
 	cb.state = state
+	cb.stateEpoch++
 
 	cb.toNewGeneration(now)
 
@@ -363,6 +416,8 @@ func (cb *CircuitBreaker) setState(state State, now time.Time) {
 func (cb *CircuitBreaker) toNewGeneration(now time.Time) {
 	cb.generation++
 	cb.counts.clear()
+	cb.genCounts = &Counts{}
+	cb.genCountsGeneration = cb.generation
 
 	var zero time.Time
 	switch cb.state {

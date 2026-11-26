@@ -104,12 +104,22 @@ type CircuitBreaker[T any] struct {
 	isExcluded    func(err error) bool
 	onStateChange func(name string, from State, to State)
 
-	mutex      sync.Mutex
-	state      State
+	mutex       sync.Mutex
+	state       State
+	stateEpoch  uint64
+	generation  uint64
+	counts      *rollingCounts
+	bucketCount int64
+	start       time.Time
+	expiry      time.Time
+}
+
+type requestToken struct {
 	generation uint64
+	stateEpoch uint64
+	age        uint64
+	state      State
 	counts     *rollingCounts
-	start      time.Time
-	expiry     time.Time
 }
 
 // NewCircuitBreaker returns a new CircuitBreaker configured with the given Settings.
@@ -141,6 +151,7 @@ func NewCircuitBreaker[T any](st Settings) *CircuitBreaker[T] {
 	}
 
 	cb.counts = newRollingCounts(numBuckets)
+	cb.bucketCount = numBuckets
 
 	if st.Timeout <= 0 {
 		cb.timeout = defaultTimeout
@@ -215,7 +226,7 @@ func (cb *CircuitBreaker[T]) Counts() Counts {
 // If a panic occurs in the request, the CircuitBreaker handles it as an error
 // and causes the same panic again.
 func (cb *CircuitBreaker[T]) Execute(req func() (T, error)) (T, error) {
-	generation, age, err := cb.beforeRequest()
+	token, err := cb.acquireRequest()
 	if err != nil {
 		var defaultValue T
 		return defaultValue, err
@@ -224,52 +235,84 @@ func (cb *CircuitBreaker[T]) Execute(req func() (T, error)) (T, error) {
 	defer func() {
 		e := recover()
 		if e != nil {
-			cb.afterRequest(generation, age, fmt.Errorf("%v", e))
+			cb.completeRequest(token, fmt.Errorf("%v", e))
 			panic(e)
 		}
 	}()
 
 	result, err := req()
-	cb.afterRequest(generation, age, err)
+	cb.completeRequest(token, err)
 	return result, err
 }
 
-func (cb *CircuitBreaker[T]) beforeRequest() (uint64, uint64, error) {
+func (cb *CircuitBreaker[T]) acquireRequest() (requestToken, error) {
 	cb.mutex.Lock()
 	defer cb.mutex.Unlock()
 
 	now := time.Now()
 	state, generation, age := cb.currentState(now)
+	token := requestToken{
+		generation: generation,
+		stateEpoch: cb.stateEpoch,
+		age:        age,
+		state:      state,
+		counts:     cb.counts,
+	}
 
 	if state == StateOpen {
-		return generation, age, ErrOpenState
+		return token, ErrOpenState
 	} else if state == StateHalfOpen && cb.counts.validRequests() >= cb.maxRequests {
-		return generation, age, ErrTooManyRequests
+		return token, ErrTooManyRequests
 	}
 
 	cb.counts.onRequest()
-	return generation, age, nil
+	token.age = cb.counts.age
+	return token, nil
 }
 
-func (cb *CircuitBreaker[T]) afterRequest(previous uint64, age uint64, err error) {
+func (cb *CircuitBreaker[T]) completeRequest(token requestToken, err error) {
 	cb.mutex.Lock()
 	defer cb.mutex.Unlock()
 
 	now := time.Now()
 	state, generation, _ := cb.currentState(now)
-	if generation != previous {
+	if generation != token.generation {
+		cb.completeStaleRequest(token, state, now, err)
 		return
+	}
+	if token.counts == nil {
+		token.counts = cb.counts
 	}
 
 	if cb.isExcluded(err) {
-		cb.onExclusion(age)
+		cb.onExclusion(token.age)
 		return
 	}
 
 	if cb.isSuccessful(err) {
-		cb.onSuccess(state, age, now)
+		cb.onSuccess(state, token.age, now)
 	} else {
-		cb.onFailure(state, age, now)
+		cb.onFailure(state, token.age, now)
+	}
+}
+
+func (cb *CircuitBreaker[T]) completeStaleRequest(token requestToken, state State, now time.Time, err error) {
+	origin := token.counts
+	if origin == nil {
+		return
+	}
+
+	switch {
+	case cb.isExcluded(err):
+		origin.onExclusion(token.age)
+	case cb.isSuccessful(err):
+		origin.onSuccess(token.age)
+	default:
+		origin.onFailure(token.age)
+		if token.state == StateClosed && state == StateClosed && cb.stateEpoch == token.stateEpoch &&
+			cb.readyToTrip(origin.Counts) {
+			cb.setState(StateOpen, now)
+		}
 	}
 }
 
@@ -337,6 +380,7 @@ func (cb *CircuitBreaker[T]) setState(state State, now time.Time) {
 
 	prev := cb.state
 	cb.state = state
+	cb.stateEpoch++
 
 	cb.toNewGeneration(now)
 
@@ -348,7 +392,7 @@ func (cb *CircuitBreaker[T]) setState(state State, now time.Time) {
 func (cb *CircuitBreaker[T]) toNewGeneration(now time.Time) {
 	cb.generation++
 	cb.start = now
-	cb.counts.clear()
+	cb.counts = newRollingCounts(cb.bucketCount)
 
 	var zero time.Time
 	switch cb.state {

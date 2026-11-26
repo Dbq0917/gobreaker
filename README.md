@@ -93,7 +93,8 @@ type Counts struct {
 
 `CircuitBreaker` clears the internal `Counts` either
 on the change of the state or at the closed-state intervals.
-`Counts` ignores the results of the requests sent before clearing.
+A result reported after that change stays attached to the generation that
+admitted its request and is never mixed into the current generation's `Counts`.
 
 `CircuitBreaker` can wrap any function to send a request:
 

@@ -450,6 +450,139 @@ func TestGeneration(t *testing.T) {
 	assert.Equal(t, Counts{}, customCB.Counts())
 }
 
+func TestStaleGenerationFailuresTripUsingOriginCounts(t *testing.T) {
+	cb := newCustom(nil)
+	tscb := &TwoStepCircuitBreaker[bool]{cb: cb}
+
+	var done []func(error)
+	for i := 0; i < 3; i++ {
+		finish, err := tscb.Allow()
+		assert.Nil(t, err)
+		done = append(done, finish)
+	}
+	assert.Equal(t, Counts{Requests: 3}, cb.Counts())
+
+	pseudoSleep(cb, cb.interval+time.Nanosecond)
+	assert.Equal(t, StateClosed, cb.State())
+	assert.Equal(t, Counts{}, cb.Counts())
+
+	done[0](errFailed)
+	assert.Equal(t, StateClosed, cb.State())
+
+	done[1](errFailed)
+	assert.Equal(t, StateOpen, cb.State())
+
+	done[2](errFailed)
+	assert.Equal(t, StateOpen, cb.State())
+	assert.Equal(t, Counts{}, cb.Counts())
+}
+
+func TestStaleGenerationResultDoesNotEnterCurrentCountsV2(t *testing.T) {
+	cb := NewCircuitBreaker[bool](Settings{Interval: time.Minute})
+	tscb := &TwoStepCircuitBreaker[bool]{cb: cb}
+
+	done, err := tscb.Allow()
+	assert.Nil(t, err)
+
+	pseudoSleep(cb, time.Minute+time.Nanosecond)
+	assert.Equal(t, StateClosed, cb.State())
+	done(errFailed)
+
+	assert.Equal(t, StateClosed, cb.State())
+	assert.Equal(t, Counts{}, cb.Counts())
+
+	assert.Nil(t, fail(cb))
+	assert.Equal(t, Counts{
+		Requests:            1,
+		TotalFailures:       1,
+		ConsecutiveFailures: 1,
+	}, cb.Counts())
+}
+
+func TestVeryStaleGenerationFailuresCanTripWhileStillClosedV2(t *testing.T) {
+	cb := NewCircuitBreaker[bool](Settings{
+		ReadyToTrip: func(counts Counts) bool {
+			return counts.Requests >= 2 && counts.TotalFailures >= 2
+		},
+	})
+	tscb := &TwoStepCircuitBreaker[bool]{cb: cb}
+
+	var done []func(error)
+	for i := 0; i < 2; i++ {
+		finish, err := tscb.Allow()
+		assert.Nil(t, err)
+		done = append(done, finish)
+	}
+
+	cb.mutex.Lock()
+	cb.toNewGeneration(time.Now())
+	cb.toNewGeneration(time.Now())
+	cb.mutex.Unlock()
+
+	done[0](errFailed)
+	assert.Equal(t, StateClosed, cb.State())
+	done[1](errFailed)
+	assert.Equal(t, StateOpen, cb.State())
+}
+
+func TestStaleFailureAfterStateCycleDoesNotReopenNewRoundV2(t *testing.T) {
+	cb := NewCircuitBreaker[bool](Settings{
+		ReadyToTrip: func(Counts) bool { return true },
+	})
+	tscb := &TwoStepCircuitBreaker[bool]{cb: cb}
+
+	done, err := tscb.Allow()
+	assert.Nil(t, err)
+
+	cb.mutex.Lock()
+	now := time.Now()
+	cb.setState(StateOpen, now)
+	cb.setState(StateHalfOpen, now)
+	cb.setState(StateClosed, now)
+	cb.mutex.Unlock()
+
+	done(errFailed)
+
+	assert.Equal(t, StateClosed, cb.State())
+	assert.Equal(t, Counts{}, cb.Counts())
+}
+
+func TestExecuteLateFailuresAcrossIntervalV2(t *testing.T) {
+	cb := NewCircuitBreaker[bool](Settings{
+		Interval: time.Minute,
+		ReadyToTrip: func(counts Counts) bool {
+			return counts.Requests >= 2 && counts.TotalFailures >= 2
+		},
+	})
+
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := cb.Execute(func() (bool, error) {
+				started <- struct{}{}
+				<-release
+				return false, errFailed
+			})
+			assert.ErrorIs(t, err, errFailed)
+		}()
+	}
+
+	<-started
+	<-started
+	pseudoSleep(cb, time.Minute+time.Nanosecond)
+	assert.Equal(t, StateClosed, cb.State())
+
+	close(release)
+	wg.Wait()
+
+	assert.Equal(t, StateOpen, cb.State())
+	assert.Equal(t, Counts{}, cb.Counts())
+}
+
 func TestCustomIsSuccessful(t *testing.T) {
 	isSuccessful := func(error) bool {
 		return true
