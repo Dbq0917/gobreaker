@@ -209,6 +209,13 @@ func (cb *CircuitBreaker[T]) Counts() Counts {
 	return cb.counts.Counts
 }
 
+// transitionSnapshot captures the bookkeeping associated with the latest
+// state transition. It is safe to call from an OnStateChange hook, which
+// already runs under the breaker mutex.
+func (cb *CircuitBreaker[T]) transitionSnapshot() (generation uint64, expiry time.Time) {
+	return cb.generation, cb.expiry
+}
+
 // Execute runs the given request if the CircuitBreaker accepts it.
 // Execute returns an error instantly if the CircuitBreaker rejects the request.
 // Otherwise, Execute returns the result of the request.
@@ -343,6 +350,18 @@ func (cb *CircuitBreaker[T]) setState(state State, now time.Time) {
 	if cb.onStateChange != nil {
 		cb.onStateChange(cb.name, prev, state)
 	}
+}
+
+// setStateFromRemote applies a state transition decided by another instance.
+// It performs the same generation bookkeeping as setState but deliberately
+// skips OnStateChange, because the transition is not locally produced and
+// must not be re-announced back to the cluster.
+func (cb *CircuitBreaker[T]) setStateFromRemote(state State, now time.Time) {
+	if cb.state == state {
+		return
+	}
+	cb.state = state
+	cb.toNewGeneration(now)
 }
 
 func (cb *CircuitBreaker[T]) toNewGeneration(now time.Time) {

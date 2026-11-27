@@ -133,6 +133,34 @@ func Get(url string) ([]byte, error) {
 
 See [example](https://github.com/sony/gobreaker/blob/master/v2/example) for details.
 
+Local-First Distributed Breaker
+--------------------------------
+
+`DistributedCircuitBreaker` serializes every request through a shared-store
+lock (lock -> read -> execute -> write -> unlock). Under high traffic the
+coordination round-trips cost more than the protected call and the breaker
+itself can overwhelm Redis.
+
+`LocalFirstCircuitBreaker` keeps the full state machine and all `Counts` in
+process memory, so `Execute` and `State` perform zero store operations. The
+shared store is only a coordination plane for state transitions:
+
+- Local transition -> non-blocking queue -> background CAS write + publish.
+- Peers converge through push notifications; a periodic read (default 5s)
+  heals missed messages, store restarts, and cold starts.
+- Writes use optimistic versioning (compare-and-swap), never distributed
+  locks. On conflict the higher-ranked state wins and `Open` dominates, so
+  one instance detecting a failure is never masked by another instance's
+  stale `Closed` view; equal ranks defer to the stored writer, preventing
+  two instances from ping-ponging the state.
+- The store holds state metadata only. Request counts stay local, which is
+  what makes the hot path free of network I/O.
+
+The trade-off is bounded propagation lag: push converges in milliseconds
+while the periodic interval is the worst-case SLA when notifications are
+lost. See the `redis` subpackage (`LocalFirstStore`) for a Redis
+implementation using a Lua CAS script and Pub/Sub.
+
 License
 -------
 
