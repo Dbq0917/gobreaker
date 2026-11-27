@@ -99,8 +99,11 @@ func TestTwoStepCircuitBreaker(t *testing.T) {
 
 	// StateOpen to StateHalfOpen
 	pseudoSleep(tscb.cb, time.Second) // over timeout
+	done, err := tscb.Allow()
+	assert.NoError(t, err)
 	assert.Equal(t, StateHalfOpen, tscb.State())
 	assert.True(t, tscb.cb.expiry.IsZero())
+	done(errExcluded)
 
 	// in half-open state, when max number of requests are in progress,
 	// others get rejected because of too many requests
@@ -126,11 +129,13 @@ func TestTwoStepCircuitBreaker(t *testing.T) {
 
 	// StateOpen to StateHalfOpen
 	pseudoSleep(tscb.cb, tscb.cb.timeout+time.Nanosecond)
+	done, err = tscb.Allow()
+	assert.NoError(t, err)
 	assert.Equal(t, StateHalfOpen, tscb.State())
 	assert.True(t, tscb.cb.expiry.IsZero())
+	done(nil)
 
 	// StateHalfOpen to StateClosed
-	assert.Nil(t, succeed2Step(tscb))
 	assert.Nil(t, succeed2Step(tscb))
 	assert.Equal(t, StateClosed, tscb.State())
 	assert.Equal(t, Counts{}, tscb.cb.Counts())

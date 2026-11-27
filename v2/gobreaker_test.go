@@ -214,22 +214,26 @@ func TestDefaultCircuitBreaker(t *testing.T) {
 
 	// StateOpen to StateHalfOpen
 	pseudoSleep(defaultCB, time.Second) // over Timeout
+	generation, age, err := defaultCB.beforeRequest()
+	assert.NoError(t, err)
 	assert.Equal(t, StateHalfOpen, defaultCB.State())
 	assert.True(t, defaultCB.expiry.IsZero())
 
 	// StateHalfOpen to StateOpen
-	assert.Nil(t, fail(defaultCB))
+	defaultCB.afterRequest(generation, age, errFailed)
 	assert.Equal(t, StateOpen, defaultCB.State())
 	assert.Equal(t, Counts{}, defaultCB.Counts())
 	assert.False(t, defaultCB.expiry.IsZero())
 
 	// StateOpen to StateHalfOpen
 	pseudoSleep(defaultCB, defaultCB.timeout+time.Nanosecond)
+	generation, age, err = defaultCB.beforeRequest()
+	assert.NoError(t, err)
 	assert.Equal(t, StateHalfOpen, defaultCB.State())
 	assert.True(t, defaultCB.expiry.IsZero())
 
 	// StateHalfOpen to StateClosed
-	assert.Nil(t, succeed(defaultCB))
+	defaultCB.afterRequest(generation, age, nil)
 	assert.Equal(t, StateClosed, defaultCB.State())
 	assert.Equal(t, Counts{}, defaultCB.Counts())
 	assert.True(t, defaultCB.expiry.IsZero())
@@ -268,9 +272,12 @@ func TestCustomCircuitBreaker(t *testing.T) {
 
 	// StateOpen to StateHalfOpen
 	pseudoSleep(customCB, customCB.timeout+time.Nanosecond)
+	generation, age, err := customCB.beforeRequest()
+	assert.NoError(t, err)
 	assert.Equal(t, StateHalfOpen, customCB.State())
 	assert.True(t, customCB.expiry.IsZero())
 	assert.Equal(t, StateChange{"cb", StateOpen, StateHalfOpen}, stateChange)
+	customCB.afterRequest(generation, age, nil)
 
 	// Excluded requests are neutral in Half-Open state.
 	// They do not affect breaker counts or state transitions.
@@ -293,11 +300,13 @@ func TestCustomCircuitBreaker(t *testing.T) {
 
 	// Transition: Open → Half-Open (after timeout expires).
 	pseudoSleep(customCB, customCB.timeout+time.Nanosecond)
+	generation, age, err = customCB.beforeRequest()
+	assert.NoError(t, err)
 	assert.Equal(t, StateHalfOpen, customCB.State())
+	customCB.afterRequest(generation, age, nil)
 
 	// Successes increment counters but do not
 	// close the breaker until the MaxRequests threshold is satisfied.
-	assert.Nil(t, succeed(customCB))
 	assert.Nil(t, succeed(customCB))
 	assert.Equal(t, StateHalfOpen, customCB.State())
 	assert.Equal(t, Counts{Requests: 2, TotalSuccesses: 2, ConsecutiveSuccesses: 2}, customCB.Counts())
@@ -406,11 +415,13 @@ func TestRollingWindowCircuitBreaker(t *testing.T) {
 
 	// StateOpen to StateHalfOpen
 	pseudoSleep(rollingCB, rollingCB.timeout+time.Nanosecond)
+	generation, age, err := rollingCB.beforeRequest()
+	assert.NoError(t, err)
 	assert.Equal(t, StateHalfOpen, rollingCB.State())
 	assert.True(t, rollingCB.expiry.IsZero())
 	assert.Equal(t, StateChange{"rw", StateOpen, StateHalfOpen}, stateChange)
+	rollingCB.afterRequest(generation, age, nil)
 
-	assert.Nil(t, succeed(rollingCB))
 	assert.Nil(t, succeed(rollingCB))
 	assert.Equal(t, StateHalfOpen, rollingCB.State())
 	assert.Equal(t, Counts{Requests: 2, TotalSuccesses: 2, ConsecutiveSuccesses: 2}, rollingCB.Counts())
@@ -443,11 +454,126 @@ func TestGeneration(t *testing.T) {
 
 	time.Sleep(time.Duration(500) * time.Millisecond) // over Interval
 	assert.Equal(t, StateClosed, customCB.State())
-	assert.Equal(t, Counts{}, customCB.Counts())
+	assert.Equal(t, Counts{Requests: 2, TotalSuccesses: 1, ConsecutiveSuccesses: 1}, customCB.Counts())
 
 	// the request from the previous generation has no effect on customCB.windowCounts.Counts
 	assert.Nil(t, <-ch)
 	assert.Equal(t, Counts{}, customCB.Counts())
+}
+
+func TestStateReadDoesNotAdvance(t *testing.T) {
+	var transitions int32
+	cb := NewCircuitBreaker[bool](Settings{
+		Name:     "readonly",
+		Interval: time.Second,
+		Timeout:  time.Second,
+		ReadyToTrip: func(counts Counts) bool {
+			return counts.ConsecutiveFailures >= 2
+		},
+		OnStateChange: func(string, State, State) {
+			atomic.AddInt32(&transitions, 1)
+		},
+	})
+
+	assert.Nil(t, fail(cb))
+	assert.Nil(t, fail(cb))
+	assert.Equal(t, StateOpen, cb.State())
+	assert.Equal(t, int32(1), atomic.LoadInt32(&transitions))
+
+	generation := cb.generation
+	counts := cb.Counts()
+	pseudoSleep(cb, 2*time.Second)
+	for i := 0; i < 100; i++ {
+		assert.Equal(t, StateOpen, cb.State())
+	}
+	assert.Equal(t, generation, cb.generation)
+	assert.Equal(t, counts, cb.Counts())
+	assert.Equal(t, int32(1), atomic.LoadInt32(&transitions))
+
+	probe, age, err := cb.beforeRequest()
+	assert.NoError(t, err)
+	assert.Equal(t, StateHalfOpen, cb.State())
+	assert.Equal(t, int32(2), atomic.LoadInt32(&transitions))
+	assert.NotEqual(t, generation, cb.generation)
+	assert.True(t, cb.expiry.IsZero())
+
+	cb.afterRequest(probe, age, errFailed)
+	assert.Equal(t, StateOpen, cb.State())
+	assert.Equal(t, int32(3), atomic.LoadInt32(&transitions))
+}
+
+func TestStateReadDoesNotResetClosedWindow(t *testing.T) {
+	cb := NewCircuitBreaker[bool](Settings{Interval: 30 * time.Second})
+	assert.Nil(t, succeed(cb))
+	assert.Equal(t, Counts{Requests: 1, TotalSuccesses: 1, ConsecutiveSuccesses: 1}, cb.Counts())
+
+	generation := cb.generation
+	counts := cb.Counts()
+	pseudoSleep(cb, 31*time.Second)
+	for i := 0; i < 100; i++ {
+		assert.Equal(t, StateClosed, cb.State())
+	}
+	assert.Equal(t, generation, cb.generation)
+	assert.Equal(t, counts, cb.Counts())
+
+	assert.Nil(t, succeed(cb))
+	assert.NotEqual(t, generation, cb.generation)
+	assert.Equal(t, Counts{Requests: 1, TotalSuccesses: 1, ConsecutiveSuccesses: 1}, cb.Counts())
+}
+
+func TestStateReadDoesNotAdvanceRollingWindow(t *testing.T) {
+	cb := newRollingWindow(nil)
+	assert.Nil(t, succeed(cb))
+	assert.Equal(t, uint64(0), cb.counts.age)
+	counts := cb.Counts()
+	pseudoSleep(cb, 6*time.Second)
+
+	for i := 0; i < 100; i++ {
+		assert.Equal(t, StateClosed, cb.State())
+		assert.Equal(t, counts, cb.Counts())
+	}
+	assert.Equal(t, uint64(0), cb.counts.age)
+
+	assert.Nil(t, succeed(cb))
+	assert.Equal(t, uint64(2), cb.counts.age)
+	assert.Equal(t, Counts{Requests: 2, TotalSuccesses: 2, ConsecutiveSuccesses: 2}, cb.Counts())
+}
+
+func TestStateReadsDuringRequestsDoNotAddTransitions(t *testing.T) {
+	var transitions int32
+	cb := NewCircuitBreaker[bool](Settings{
+		Timeout: time.Second,
+		ReadyToTrip: func(counts Counts) bool {
+			return counts.ConsecutiveFailures >= 2
+		},
+		OnStateChange: func(string, State, State) {
+			atomic.AddInt32(&transitions, 1)
+		},
+	})
+
+	assert.Nil(t, fail(cb))
+	assert.Nil(t, fail(cb))
+	pseudoSleep(cb, 2*time.Second)
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := 0; j < 1000; j++ {
+				_ = cb.State()
+			}
+		}()
+	}
+	close(start)
+
+	assert.Nil(t, fail(cb))
+	wg.Wait()
+
+	assert.Equal(t, int32(3), atomic.LoadInt32(&transitions))
+	assert.Equal(t, StateOpen, cb.State())
 }
 
 func TestCustomIsSuccessful(t *testing.T) {

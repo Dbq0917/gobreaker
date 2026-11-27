@@ -181,29 +181,14 @@ func (dcb *DistributedCircuitBreaker[T]) extract() SharedState {
 }
 
 // State returns the State of DistributedCircuitBreaker.
-func (dcb *DistributedCircuitBreaker[T]) State() (state State, err error) {
+// It only reads the shared state and never advances it.
+func (dcb *DistributedCircuitBreaker[T]) State() (State, error) {
 	shared, err := dcb.getSharedState()
 	if err != nil {
 		return shared.State, err
 	}
 
-	err = dcb.lock()
-	if err != nil {
-		return state, err
-	}
-	defer func() {
-		e := dcb.unlock()
-		if err == nil {
-			err = e
-		}
-	}()
-
-	dcb.inject(shared)
-	state = dcb.CircuitBreaker.State()
-	shared = dcb.extract()
-
-	err = dcb.setSharedState(shared)
-	return state, err
+	return shared.State, nil
 }
 
 // Execute runs the given request if the DistributedCircuitBreaker accepts it.

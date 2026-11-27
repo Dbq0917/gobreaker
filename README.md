@@ -55,7 +55,7 @@ type Settings struct {
   If `BucketPeriod` is less than or equal to 0, `CircuitBreaker` will use a fixed window strategy instead.
 
 - `Timeout` is the period of the open state,
-  after which the state of `CircuitBreaker` becomes half-open.
+  after which the next processed request moves the state to half-open.
   If `Timeout` is 0, the timeout value of `CircuitBreaker` is set to 60 seconds.
 
 - `ReadyToTrip` is called with a copy of `Counts` whenever a request fails in the closed state.
@@ -94,6 +94,10 @@ type Counts struct {
 `CircuitBreaker` clears the internal `Counts` either
 on the change of the state or at the closed-state intervals.
 `Counts` ignores the results of the requests sent before clearing.
+
+`State` and `Counts` only observe the breaker. They do not advance
+time-based transitions or reset counters; those changes happen while
+requests are being processed.
 
 `CircuitBreaker` can wrap any function to send a request:
 

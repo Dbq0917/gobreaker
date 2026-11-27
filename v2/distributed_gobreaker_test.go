@@ -78,13 +78,6 @@ func dcbPseudoSleep(dcb *DistributedCircuitBreaker[any], period time.Duration) {
 	}
 
 	state.Expiry = state.Expiry.Add(-period)
-	// Reset counts if the interval has passed
-	if time.Now().After(state.Expiry) {
-		state.Counts.clear()
-		for i := range state.Buckets {
-			state.Buckets[i].clear()
-		}
-	}
 
 	err = dcb.setSharedState(state)
 	if err != nil {
@@ -141,10 +134,11 @@ func TestDistributedCircuitBreakerStateTransitions(t *testing.T) {
 
 	// Wait for timeout so that the state will move to half-open
 	dcbPseudoSleep(dcb, dcb.timeout+time.Nanosecond)
+	assert.NoError(t, successRequest(dcb))
 	assertState(t, dcb, StateHalfOpen)
 
 	// StateHalfOpen to StateClosed
-	for i := 0; i < int(dcb.maxRequests); i++ {
+	for i := 0; i < int(dcb.maxRequests)-1; i++ {
 		assert.NoError(t, successRequest(dcb))
 	}
 	assertState(t, dcb, StateClosed)
@@ -154,6 +148,40 @@ func TestDistributedCircuitBreakerStateTransitions(t *testing.T) {
 		assert.NoError(t, failRequest(dcb))
 	}
 	assertState(t, dcb, StateOpen)
+}
+
+func TestDistributedStateReadDoesNotAdvance(t *testing.T) {
+	dcb := setUpDCB()
+
+	for i := 0; i < 6; i++ {
+		assert.NoError(t, failRequest(dcb))
+	}
+	assertState(t, dcb, StateOpen)
+
+	dcbPseudoSleep(dcb, dcb.timeout+time.Nanosecond)
+	before, err := dcb.getSharedState()
+	assert.NoError(t, err)
+	assert.Equal(t, StateOpen, before.State)
+
+	for i := 0; i < 100; i++ {
+		state, err := dcb.State()
+		assert.NoError(t, err)
+		assert.Equal(t, StateOpen, state)
+	}
+
+	afterReads, err := dcb.getSharedState()
+	assert.NoError(t, err)
+	assert.Equal(t, before.State, afterReads.State)
+	assert.Equal(t, before.Generation, afterReads.Generation)
+	assert.Equal(t, before.Counts, afterReads.Counts)
+	assert.Equal(t, before.Expiry, afterReads.Expiry)
+
+	assert.NoError(t, successRequest(dcb))
+	afterRequest, err := dcb.getSharedState()
+	assert.NoError(t, err)
+	assert.Equal(t, StateHalfOpen, afterRequest.State)
+	assert.NotEqual(t, before.Generation, afterRequest.Generation)
+	assertState(t, dcb, StateHalfOpen)
 }
 
 func TestDistributedCircuitBreakerExecution(t *testing.T) {
@@ -248,10 +276,11 @@ func TestCustomDistributedCircuitBreaker(t *testing.T) {
 	t.Run("Timeout and Half-Open State", func(t *testing.T) {
 		// Simulate timeout to transition to half-open state
 		dcbPseudoSleep(customDCB, customDCB.timeout+time.Nanosecond)
+		assert.NoError(t, successRequest(customDCB))
 		assertState(t, customDCB, StateHalfOpen)
 
 		// Successful requests in half-open state should close the circuit
-		for i := 0; i < 3; i++ {
+		for i := 0; i < int(customDCB.maxRequests)-1; i++ {
 			assert.NoError(t, successRequest(customDCB))
 		}
 		assertState(t, customDCB, StateClosed)
@@ -300,11 +329,13 @@ func TestCustomDistributedCircuitBreakerStateTransitions(t *testing.T) {
 
 		// Simulate timeout to transition to Half-Open
 		dcbPseudoSleep(dcb, dcb.timeout+time.Nanosecond)
+		err = successRequest(dcb)
+		assert.NoError(t, err)
 		assertState(t, dcb, StateHalfOpen)
 		assert.Equal(t, StateChange{"cb", StateOpen, StateHalfOpen}, stateChange)
 
 		// Successful requests in Half-Open state should close the circuit
-		for i := 0; i < int(dcb.maxRequests); i++ {
+		for i := 0; i < int(dcb.maxRequests)-1; i++ {
 			err := successRequest(dcb)
 			assert.NoError(t, err)
 		}

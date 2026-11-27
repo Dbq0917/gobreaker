@@ -58,7 +58,7 @@ func (s State) String() string {
 // If BucketPeriod is less than or equal to 0, the CircuitBreaker will use a fixed window strategy instead.
 //
 // Timeout is the period of the open state,
-// after which the state of the CircuitBreaker becomes half-open.
+// after which the next processed request moves the state to half-open.
 // If Timeout is less than or equal to 0, the timeout value of the CircuitBreaker is set to 60 seconds.
 //
 // ReadyToTrip is called with a copy of Counts whenever a request fails in the closed state.
@@ -192,13 +192,13 @@ func (cb *CircuitBreaker[T]) Name() string {
 }
 
 // State returns the current state of the CircuitBreaker.
+// It does not advance the state machine; transitions happen only while
+// requests are being processed.
 func (cb *CircuitBreaker[T]) State() State {
 	cb.mutex.Lock()
 	defer cb.mutex.Unlock()
 
-	now := time.Now()
-	state, _, _ := cb.currentState(now)
-	return state
+	return cb.state
 }
 
 // Counts returns internal counters
